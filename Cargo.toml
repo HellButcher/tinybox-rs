@@ -9,7 +9,7 @@ keywords = ["box", "collection", "dyn", "dst"]
 categories = ["data-structures", "no-std"]
 readme = "README.md"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 
 [features]
 # allow to use unstable features of Rust (nightly)

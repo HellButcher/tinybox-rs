@@ -8,13 +8,15 @@
 <!-- Short Introduction -->
 `TinyBox` is like `Box`, but with an optimization that avoids allocations for small data-structures. This works by storing the value-bits inside the box itself, when the data-structure fits inside a pointer. This is especially usefull for dynamically sized types like traits.
 
+By default `TinyBox` uses the global allocator (`Global`), but it is fully generic over any [`Allocator`](https://doc.rust-lang.org/core/alloc/trait.Allocator.html), enabling custom allocation strategies without nightly features.
+
 ## Example
 
 This example stores a value inside the `TinyBox` without requireing an allocation.
 ```rust
 use tinybox::TinyBox;
 let boxed = TinyBox::new(1234usize);
-assert_eq!(1234, *boxed)
+assert_eq!(1234, *boxed);
 ```
 
 This looks not very usefull, because the value can be stored inside a `usize` variable without `TinyBox`. Here is an more useful example that uses dyn-traits. The `tinybox!` macro is used to coerce the value to a dyn-trait in stable-rust.
@@ -26,10 +28,23 @@ assert_eq!(TypeId::of::<usize>(), (*boxed).type_id());
 assert_eq!(1234, *boxed.downcast::<usize>().unwrap());
 ```
 
+### Custom Allocators
+
+The `TinyBox` type is generic over an allocator (`TinyBox<T, A>`), and all construction methods have a corresponding `*_in` variant. Use these when you need a specific allocator:
+
+```rust
+use tinybox::TinyBox;
+use std::alloc::System;
+
+let boxed = TinyBox::<i32, _>::new_in(42, System);
+assert_eq!(42, *boxed);
+```
+
+The `clone` method also clones the inner allocator, so a copy of a `TinyBox` uses the same allocation strategy.
 
 ## `no_std`
 
-This crate should also work without `std`. No additional configuration required.
+This crate works without `std`. No additional configuration required.
 
 ## License
 

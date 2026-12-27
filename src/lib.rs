@@ -9,13 +9,18 @@ extern crate alloc;
 extern crate std;
 
 use core::{
-    alloc::Layout,
+    alloc::{AllocError, Allocator, Layout},
     any, borrow, cmp,
     error::Error,
     fmt, hash,
     mem::{self, MaybeUninit},
     ops, pin, ptr, task,
 };
+
+use alloc::alloc::Global;
+
+#[doc(hidden)]
+pub use core::mem::forget as __forget;
 
 /// A [`Box`]-Like type that stores values inline when they fit, and in a heap allocation otherwise.
 ///
@@ -24,22 +29,25 @@ use core::{
 /// buffer plus one word used for the address/data portion of the pointer itself when the
 /// value is small enough to fit inline. Values whose size and alignment fit within that
 /// buffer are stored directly inside the struct with no heap allocation. Larger values are
-/// allocated on the heap behind a fat pointer, while the struct still contains only the
+/// allocated on a heap behind a fat pointer, while the struct still contains only the
 /// data pointer and metadata.
 ///
 /// The const generic `S` controls the inline storage capacity (in additional pointer-sized
 /// words beyond the one consumed by the pointer's address bits). Use [`TinyBox`] for zero
 /// inline space (`S=0`), or pick a larger `S` to favour slightly bigger types that still fit inline.
-pub struct TinyBoxSized<T: ?Sized, const S: usize>([usize; S], *mut T);
+///
+/// The generic `A` specifies the allocator used for heap allocations. It defaults to
+/// [`Global`]. Heap-allocated values are freed using this same allocator in [`Drop`].
+/// Clone also clones the inner allocator, so a cloned `TinyBox` uses the same allocation strategy.
+pub struct TinyBoxSized<T: ?Sized, const S: usize, A: Allocator = Global>([usize; S], *mut T, A);
 
 /// A [`TinyBoxSized`] with zero inline storage (`S=0`).
-pub type TinyBox<T> = TinyBoxSized<T, 0>;
+///
+/// The second generic parameter `A` defaults to [`Global`].
+pub type TinyBox<T, A = Global> = TinyBoxSized<T, 0, A>;
 
 const PTR_SIZE: usize = size_of::<*mut usize>();
 const PTR_ALIGN: usize = align_of::<*mut usize>();
-
-#[doc(hidden)]
-pub use core::mem::forget as __forget;
 
 #[inline]
 fn ptr_with_metadata_of<T: ?Sized, U: ?Sized>(ptr: *const T, meta: *const U) -> *const U {
@@ -95,7 +103,8 @@ fn ptr_mut_with_metadata_of<T: ?Sized, U: ?Sized>(ptr: *mut T, meta: *mut U) -> 
 /// Creates a [`TinyBox`] or [`TinyBoxSized`] from an expression, optionally casting/coercing the inner type.
 ///
 /// This is a convenience macro for constructing tiny boxes and coercing, primarily used with trait
-/// objects (e.g. `dyn Any`).
+/// objects (e.g. `dyn Any`). The macro uses the global allocator for any heap allocations.
+/// For a custom allocator, use [`TinyBox::new_in`] or [`TinyBoxSized::new_in`] directly.
 ///
 /// # Syntax
 ///
@@ -157,10 +166,125 @@ impl<T: ?Sized, const S: usize> TinyBoxSized<T, S> {
     ///
     /// Note that even if `T` has size `0`, the pointer must be non-null and properly aligned.
     ///
+    /// This variant uses the global allocator for any heap allocations. For a custom allocator,
+    /// use [`read_raw_in`].
+    ///
+    /// [`read_raw_in`]: Self::read_raw_in
     /// [`ptr::read`]: std::ptr::read
     /// [`mem::forget`]: std::mem::forget
     /// [valid]: std::ptr#safety
     pub unsafe fn read_raw(src: *mut T) -> Self
+    where
+        T: 'static,
+    {
+        // SAFETY: `src` validity and alignment are guaranteed by the caller contract documented
+        // in this function's Safety section. `read_raw_in` has the same safety requirements.
+        unsafe { Self::read_raw_in(src, Global) }
+    }
+
+    /// # Safety
+    /// Behavior is undefined if any of the following conditions are violated:
+    /// * `src` must be [valid] for reads.
+    /// * `src` must be properly aligned.
+    /// * `src` must point to a properly initialized value of type `T`.
+    /// * the value at `src` must not be used or dropped after `read_raw` is called.
+    ///
+    /// Like [`ptr::read`], `read_raw` creates a bitwise copy of `T`, regardless of
+    /// whether `T` is [`Copy`]. If `T` is not [`Copy`], using the value at
+    /// `*src` after calling `read_raw` can violate memory safety. This also
+    /// applies for dropping dte value at `src`. It is recommended, that
+    /// [`mem::forget`] is called on the value at `src`.
+    ///
+    /// Note that even if `T` has size `0`, the pointer must be non-null and properly aligned.
+    ///
+    /// This variant uses the global allocator for any heap allocations. For a custom allocator,
+    /// use [`try_read_raw_in`].
+    ///
+    /// [`read_raw_in`]: Self::read_raw_in
+    /// [`ptr::read`]: std::ptr::read
+    /// [`mem::forget`]: std::mem::forget
+    /// [valid]: std::ptr#safety
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AllocError`] if the value does not fit inline and the allocator fails.
+    pub unsafe fn try_read_raw(src: *mut T) -> Result<Self, AllocError>
+    where
+        T: 'static,
+    {
+        // SAFETY: `src` validity and alignment are guaranteed by the caller contract documented
+        // in this function's Safety section. `try_read_raw_in` has the same safety requirements.
+        unsafe { Self::try_read_raw_in(src, Global) }
+    }
+}
+
+impl<T: ?Sized, const S: usize, A: Allocator> TinyBoxSized<T, S, A> {
+    /// # Safety
+    /// Behavior is undefined if any of the following conditions are violated:
+    /// * `src` must be [valid] for reads.
+    /// * `src` must be properly aligned.
+    /// * `src` must point to a properly initialized value of type `T`.
+    /// * the value at `src` must not be used or dropped after `read_raw` is called.
+    ///
+    /// Like [`ptr::read`], `read_raw_in` creates a bitwise copy of `T`, regardless of
+    /// whether `T` is [`Copy`]. If `T` is not [`Copy`], using the value at
+    /// `*src` after calling `read_raw` can violate memory safety. This also
+    /// applies for dropping dte value at `src`. It is recommended, that
+    /// [`mem::forget`] is called on the value at `src`.
+    ///
+    /// Note that even if `T` has size `0`, the pointer must be non-null and properly aligned.
+    ///
+    /// The allocator `alloc` is stored inside the returned `TinyBox` and used for heap deallocation
+    /// when the box is dropped. If the value fits inline, no allocation occurs and the allocator
+    /// is still stored but unused.
+    ///
+    /// [`read_raw`]: Self::read_raw
+    /// [`ptr::read`]: std::ptr::read
+    /// [`mem::forget`]: std::mem::forget
+    /// [valid]: std::ptr#safety
+    pub unsafe fn read_raw_in(src: *mut T, alloc: A) -> Self
+    where
+        T: 'static,
+    {
+        // SAFETY: `src` is guaranteed to be a valid, properly aligned pointer to a value of type `T`
+        // by the caller-contract documented in this function's Safety section.
+        let layout = unsafe { Layout::for_value_raw::<T>(src) };
+
+        // SAFETY: has same safety requirements as `try_read_raw_in`
+        match unsafe { Self::try_read_raw_in(src, alloc) } {
+            Ok(boxed) => boxed,
+            Err(_) => alloc::alloc::handle_alloc_error(layout),
+        }
+    }
+
+    /// # Safety
+    /// Behavior is undefined if any of the following conditions are violated:
+    /// * `src` must be [valid] for reads.
+    /// * `src` must be properly aligned.
+    /// * `src` must point to a properly initialized value of type `T`.
+    /// * the value at `src` must not be used or dropped after `read_raw` is called.
+    ///
+    /// Like [`ptr::read`], `read_raw_in` creates a bitwise copy of `T`, regardless of
+    /// whether `T` is [`Copy`]. If `T` is not [`Copy`], using the value at
+    /// `*src` after calling `read_raw` can violate memory safety. This also
+    /// applies for dropping dte value at `src`. It is recommended, that
+    /// [`mem::forget`] is called on the value at `src`.
+    ///
+    /// Note that even if `T` has size `0`, the pointer must be non-null and properly aligned.
+    ///
+    /// The allocator `alloc` is stored inside the returned `TinyBox` and used for heap deallocation
+    /// when the box is dropped. If the value fits inline, no allocation occurs and the allocator
+    /// is still stored but unused.
+    ///
+    /// [`read_raw`]: Self::read_raw
+    /// [`ptr::read`]: std::ptr::read
+    /// [`mem::forget`]: std::mem::forget
+    /// [valid]: std::ptr#safety
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AllocError`] if the value does not fit inline and the allocator fails.
+    pub unsafe fn try_read_raw_in(src: *mut T, alloc: A) -> Result<Self, AllocError>
     where
         T: 'static,
     {
@@ -182,7 +306,8 @@ impl<T: ?Sized, const S: usize> TinyBoxSized<T, S> {
             unsafe {
                 dest_buf
                     .cast::<u8>()
-                    .copy_from(src as *const u8, layout.size()); // copy the value to the buffer
+                    .copy_from(src.cast::<u8>(), layout.size()); // copy the value to the buffer
+
                 // set the pointer metadata and provenance
                 // Note: we use the address-bits for data.
                 // The data might be overlapped with the data written above (we need to keep this data).
@@ -199,7 +324,7 @@ impl<T: ?Sized, const S: usize> TinyBoxSized<T, S> {
                     let new_payload = dest.as_ptr().cast::<usize>().add(S).read();
                     debug_assert_eq!(payload_in_ptr, new_payload);
                 }
-                dest.assume_init()
+                Ok(dest.assume_init())
             }
         } else {
             // Alloc
@@ -209,11 +334,11 @@ impl<T: ?Sized, const S: usize> TinyBoxSized<T, S> {
             // which is valid for writes. The value is copied from the valid source `src` into the
             // newly allocated heap memory.
             unsafe {
-                let heap_ptr = alloc::alloc::alloc(layout);
-                heap_ptr.copy_from(src as *const u8, layout.size()); // copy the value to the heap-location
+                let heap_ptr = alloc.allocate(layout)?.cast::<u8>().as_ptr();
+                heap_ptr.copy_from(src.cast::<u8>(), layout.size()); // copy the value to the heap-location
                 let heap_ptr = ptr_mut_with_metadata_of(heap_ptr, src); // convert to a fat-pointer
 
-                Self([0; S], heap_ptr)
+                Ok(Self([0; S], heap_ptr, alloc))
             }
         }
     }
@@ -272,11 +397,21 @@ impl<T: ?Sized, const S: usize> TinyBoxSized<T, S> {
         }
     }
 
+    #[must_use]
     #[inline]
-    unsafe fn cast_unchecked<U>(self) -> TinyBoxSized<U, S> {
-        let Self(buf, ptr) = self;
-        mem::forget(self);
-        TinyBoxSized::<U, S>(buf, ptr.cast::<U>())
+    fn split_raw_parts(boxed: Self) -> ([usize; S], *mut T, A) {
+        let boxed = mem::ManuallyDrop::new(boxed);
+        let buf = boxed.0;
+        let ptr = boxed.1;
+        // SAFETY: `boxed` is wrapped in `ManuallyDrop`, so the allocator at field 2 is still valid.
+        let alloc = unsafe { ptr::read(&raw const boxed.2) };
+        (buf, ptr, alloc)
+    }
+
+    #[inline]
+    unsafe fn cast_unchecked<U>(self) -> TinyBoxSized<U, S, A> {
+        let (buf, ptr, alloc) = Self::split_raw_parts(self);
+        TinyBoxSized::<U, S, A>(buf, ptr.cast::<U>(), alloc)
     }
 
     /// Casts the Tiny-Box in a different type by mapping pointer to a different type.
@@ -292,16 +427,15 @@ impl<T: ?Sized, const S: usize> TinyBoxSized<T, S> {
     pub unsafe fn __map_ptr_unchecked<U: ?Sized>(
         self,
         mapper: impl FnOnce(*mut T) -> *mut U,
-    ) -> TinyBoxSized<U, S> {
-        let Self(buf, ptr) = self;
-        mem::forget(self);
-        TinyBoxSized::<U, S>(buf, mapper(ptr))
+    ) -> TinyBoxSized<U, S, A> {
+        let (buf, ptr, alloc) = Self::split_raw_parts(self);
+        TinyBoxSized::<U, S, A>(buf, mapper(ptr), alloc)
     }
 
     /// Coerces the inner pointer to a different type, returning a new tiny-box with the same inline storage.
     #[cfg(feature = "unstable")]
     #[inline]
-    pub fn coerce<U: ?Sized>(self) -> TinyBoxSized<U, S>
+    pub fn coerce<U: ?Sized>(self) -> TinyBoxSized<U, S, A>
     where
         T: core::marker::Unsize<U>,
     {
@@ -317,8 +451,72 @@ impl<T: Sized, const S: usize> TinyBoxSized<T, S> {
     /// satisfy `size <= (S + 1) * sizeof(usize)` and `align <= sizeof(usize)`. In that case
     /// no heap allocation occurs. Otherwise the value is heap-allocated and the struct
     /// holds a pointer to it (then it is similar to [`Box`]).
+    ///
+    /// This variant uses the global allocator for any heap allocations. For a custom allocator,
+    /// use [`new_in`].
+    ///
+    /// [`new_in`]: Self::new_in
     #[inline]
     pub fn new(v: T) -> Self {
+        Self::new_in(v, Global)
+    }
+    /// Creates a new tiny-box, storing `v` inline if it fits or on the heap otherwise.
+    ///
+    /// A value is considered "tiny" and stored inline when both its size and alignment
+    /// satisfy `size <= (S + 1) * sizeof(usize)` and `align <= sizeof(usize)`. In that case
+    /// no heap allocation occurs. Otherwise the value is heap-allocated and the struct
+    /// holds a pointer to it (then it is similar to [`Box`]).
+    ///
+    /// This variant uses the global allocator for any heap allocations. For a custom allocator,
+    /// use [`try_new_in`].
+    ///
+    /// [`try_new_in`]: Self::try_new_in
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AllocError`] if the value does not fit inline and the allocator fails.
+    #[inline]
+    pub fn try_new(v: T) -> Result<Self, AllocError> {
+        Self::try_new_in(v, Global)
+    }
+}
+
+impl<T: Sized, const S: usize, A: Allocator> TinyBoxSized<T, S, A> {
+    /// Creates a new tiny-box, storing `v` inline if it fits or on the heap otherwise.
+    ///
+    /// A value is considered "tiny" and stored inline when both its size and alignment
+    /// satisfy `size <= (S + 1) * sizeof(usize)` and `align <= sizeof(usize)`. In that case
+    /// no heap allocation occurs. Otherwise the value is heap-allocated and the struct
+    /// holds a pointer to it (then it is similar to [`Box`]).
+    ///
+    /// The allocator `alloc` is stored inside the returned `TinyBox` and used for heap deallocation
+    /// when the box is dropped. If the value fits inline, no allocation occurs and the allocator
+    /// is still stored but unused.
+    #[inline]
+    pub fn new_in(v: T, alloc: A) -> Self {
+        let layout = Layout::new::<T>();
+        match Self::try_new_in(v, alloc) {
+            Ok(boxed) => boxed,
+            Err(_) => alloc::alloc::handle_alloc_error(layout),
+        }
+    }
+
+    /// Creates a new tiny-box, storing `v` inline if it fits or on the heap otherwise.
+    ///
+    /// A value is considered "tiny" and stored inline when both its size and alignment
+    /// satisfy `size <= (S + 1) * sizeof(usize)` and `align <= sizeof(usize)`. In that case
+    /// no heap allocation occurs. Otherwise the value is heap-allocated and the struct
+    /// holds a pointer to it (then it is similar to [`Box`]).
+    ///
+    /// The allocator `alloc` is stored inside the returned `TinyBox` and used for heap deallocation
+    /// when the box is dropped. If the value fits inline, no allocation occurs and the allocator
+    /// is still stored but unused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AllocError`] if the value does not fit inline and the allocator fails.
+    #[inline]
+    pub fn try_new_in(v: T, alloc: A) -> Result<Self, AllocError> {
         let layout = Layout::new::<T>();
         if Self::is_tiny_by_layout(layout) {
             let mut dest: MaybeUninit<Self> = MaybeUninit::zeroed();
@@ -332,7 +530,7 @@ impl<T: Sized, const S: usize> TinyBoxSized<T, S> {
             // the address-bits encoding the inline data).
             unsafe {
                 dest_buf.write(v); // copy the value to the buffer
-                dest.assume_init()
+                Ok(dest.assume_init())
             }
         } else {
             // SAFETY: `layout` has the correct size and alignment for `T` (computed via
@@ -341,17 +539,17 @@ impl<T: Sized, const S: usize> TinyBoxSized<T, S> {
             // The pointer is then cast to `*mut T` (address-only cast, alignment preserved since
             // allocation aligns to at least `align_of::<T>()`).
             unsafe {
-                let ptr = alloc::alloc::alloc(layout).cast::<T>();
+                let ptr = alloc.allocate(layout)?.cast::<T>().as_ptr();
                 ptr.write(v);
-                Self([0; S], ptr)
+                Ok(Self([0; S], ptr, alloc))
             }
         }
     }
 
     /// Consumes the tiny-box, returning the inner value.
     ///
-    /// If the value is stored on the heap, the heap allocation is deallocated as part of
-    /// this operation. If the value is stored inline, no allocation is involved and the
+    /// If the value is stored on the heap, the heap allocation is deallocated using the allocator
+    /// stored in the `TinyBox`. If the value is stored inline, no allocation is involved and the
     /// value is moved directly from the struct's buffer.
     #[must_use]
     pub fn into_inner(boxed: Self) -> T {
@@ -382,7 +580,7 @@ impl<T: Sized, const S: usize> TinyBoxSized<T, S> {
     }
 }
 
-impl<T: ?Sized, const S: usize> ops::Deref for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> ops::Deref for TinyBoxSized<T, S, A> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
@@ -393,7 +591,7 @@ impl<T: ?Sized, const S: usize> ops::Deref for TinyBoxSized<T, S> {
     }
 }
 
-impl<T: ?Sized, const S: usize> ops::DerefMut for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> ops::DerefMut for TinyBoxSized<T, S, A> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: `as_ptr_mut()` returns a pointer that is valid for reads and writes and
@@ -404,38 +602,39 @@ impl<T: ?Sized, const S: usize> ops::DerefMut for TinyBoxSized<T, S> {
     }
 }
 
-impl<T: ?Sized, const S: usize> borrow::Borrow<T> for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> borrow::Borrow<T> for TinyBoxSized<T, S, A> {
     fn borrow(&self) -> &T {
         self
     }
 }
 
-impl<T: ?Sized, const S: usize> borrow::BorrowMut<T> for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> borrow::BorrowMut<T> for TinyBoxSized<T, S, A> {
     fn borrow_mut(&mut self) -> &mut T {
         self
     }
 }
 
-impl<T: ?Sized, const S: usize> AsRef<T> for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> AsRef<T> for TinyBoxSized<T, S, A> {
     fn as_ref(&self) -> &T {
         self
     }
 }
 
-impl<T: ?Sized, const S: usize> AsMut<T> for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> AsMut<T> for TinyBoxSized<T, S, A> {
     fn as_mut(&mut self) -> &mut T {
         self
     }
 }
 
-impl<T: ?Sized, const S: usize> Drop for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> Drop for TinyBoxSized<T, S, A> {
     fn drop(&mut self) {
         // SAFETY: When stored inline, `as_ptr_mut()` points to the value in our own storage
         // (valid because `&mut self` keeps us alive). When heap-allocated, `self.1` points to
         // a valid heap allocation with the correct layout for `T`. We drop the value first,
-        // then free the heap block. The struct's fields are dropped by the compiler after this
-        // function returns, but since we only hold a `*mut T` and `[usize; S]` buffer, there's
-        // nothing extra to clean up — the buffer is just plain data.
+        // then free the heap block using the allocator stored in `self.2` (the third field).
+        // The struct's fields are dropped by the compiler after this function returns, but since
+        // we only hold a `*mut T`, `[usize; S]` buffer, and an allocator, there's nothing extra
+        // to clean up — the buffer is just plain data.
         unsafe {
             if self.is_tiny() {
                 let ptr = self.as_ptr_mut();
@@ -457,28 +656,34 @@ impl<T: Default + Sized, const S: usize> Default for TinyBoxSized<T, S> {
     }
 }
 
-impl<T: Clone + Sized, const S: usize> Clone for TinyBoxSized<T, S> {
+impl<T: Clone + Sized, const S: usize, A: Allocator + Clone> Clone for TinyBoxSized<T, S, A> {
+    /// Returns a clone of this tiny-box.
+    ///
+    /// The inner value is cloned, and the allocator is also cloned so that the returned
+    /// `TinyBox` uses the same allocation strategy as the original.
     #[inline]
     fn clone(&self) -> Self {
-        Self::new(T::clone(self))
+        Self::new_in(T::clone(self), self.2.clone())
     }
 }
 
-impl<T: ?Sized + fmt::Display, const S: usize> fmt::Display for TinyBoxSized<T, S> {
+impl<T: ?Sized + fmt::Display, const S: usize, A: Allocator> fmt::Display
+    for TinyBoxSized<T, S, A>
+{
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         T::fmt(self, f)
     }
 }
 
-impl<T: ?Sized + fmt::Debug, const S: usize> fmt::Debug for TinyBoxSized<T, S> {
+impl<T: ?Sized + fmt::Debug, const S: usize, A: Allocator> fmt::Debug for TinyBoxSized<T, S, A> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         T::fmt(self, f)
     }
 }
 
-impl<T: ?Sized, const S: usize> fmt::Pointer for TinyBoxSized<T, S> {
+impl<T: ?Sized, const S: usize, A: Allocator> fmt::Pointer for TinyBoxSized<T, S, A> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ptr: *const T = self.as_ptr();
@@ -486,8 +691,8 @@ impl<T: ?Sized, const S: usize> fmt::Pointer for TinyBoxSized<T, S> {
     }
 }
 
-impl<T: ?Sized + PartialEq<Rhs::Target>, Rhs: ops::Deref, const S: usize> PartialEq<Rhs>
-    for TinyBoxSized<T, S>
+impl<T: ?Sized + PartialEq<Rhs::Target>, Rhs: ops::Deref, const S: usize, A: Allocator>
+    PartialEq<Rhs> for TinyBoxSized<T, S, A>
 {
     #[inline]
     fn eq(&self, other: &Rhs) -> bool {
@@ -495,8 +700,8 @@ impl<T: ?Sized + PartialEq<Rhs::Target>, Rhs: ops::Deref, const S: usize> Partia
     }
 }
 
-impl<T: ?Sized + PartialOrd<Rhs::Target>, Rhs: ops::Deref, const S: usize> PartialOrd<Rhs>
-    for TinyBoxSized<T, S>
+impl<T: ?Sized + PartialOrd<Rhs::Target>, Rhs: ops::Deref, const S: usize, A: Allocator>
+    PartialOrd<Rhs> for TinyBoxSized<T, S, A>
 {
     #[inline]
     fn partial_cmp(&self, other: &Rhs) -> Option<cmp::Ordering> {
@@ -520,23 +725,25 @@ impl<T: ?Sized + PartialOrd<Rhs::Target>, Rhs: ops::Deref, const S: usize> Parti
     }
 }
 
-impl<T: ?Sized + Ord, const S: usize> Ord for TinyBoxSized<T, S> {
+impl<T: ?Sized + Ord, const S: usize, A: Allocator> Ord for TinyBoxSized<T, S, A> {
     #[inline]
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         T::cmp(self, other)
     }
 }
 
-impl<T: ?Sized + Eq, const S: usize> Eq for TinyBoxSized<T, S> {}
+impl<T: ?Sized + Eq, const S: usize, A: Allocator> Eq for TinyBoxSized<T, S, A> {}
 
-impl<T: ?Sized + hash::Hash, const S: usize> hash::Hash for TinyBoxSized<T, S> {
+impl<T: ?Sized + hash::Hash, const S: usize, A: Allocator> hash::Hash for TinyBoxSized<T, S, A> {
     #[inline]
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
         T::hash(self, state);
     }
 }
 
-impl<T: ?Sized + hash::Hasher, const S: usize> hash::Hasher for TinyBoxSized<T, S> {
+impl<T: ?Sized + hash::Hasher, const S: usize, A: Allocator> hash::Hasher
+    for TinyBoxSized<T, S, A>
+{
     fn finish(&self) -> u64 {
         (**self).finish()
     }
@@ -581,7 +788,7 @@ impl<T: ?Sized + hash::Hasher, const S: usize> hash::Hasher for TinyBoxSized<T, 
     }
 }
 
-impl<E: Error, const S: usize> Error for TinyBoxSized<E, S> {
+impl<E: Error, const S: usize, A: Allocator> Error for TinyBoxSized<E, S, A> {
     #[allow(
         deprecated,
         reason = "implementing deprecated method for compatibility"
@@ -595,7 +802,9 @@ impl<E: Error, const S: usize> Error for TinyBoxSized<E, S> {
     }
 }
 
-impl<F: ?Sized + Future + Unpin, const S: usize> Future for TinyBoxSized<F, S> {
+impl<F: ?Sized + Future + Unpin, const S: usize, A: Allocator + Unpin> Future
+    for TinyBoxSized<F, S, A>
+{
     type Output = F::Output;
 
     #[inline]
@@ -604,26 +813,26 @@ impl<F: ?Sized + Future + Unpin, const S: usize> Future for TinyBoxSized<F, S> {
     }
 }
 
-// SAFETY: `TinyBoxSized<T, S>` wraps a pointer to `T` (heap) or inline storage containing `T`
+// SAFETY: `TinyBoxSized<T, S, A>` wraps a pointer to `T` (heap) or inline storage containing `T`
 // (inline). In both cases, accessing the inner `T` through `&T` or `&mut T` is equivalent to
 // accessing it directly — there are no interior mutability or synchronization primitives that
 // would restrict cross-thread access. Since `T: Send`, all data inside the box can be safely
 // transferred to another thread.
-unsafe impl<T: ?Sized + Send, const S: usize> Send for TinyBoxSized<T, S> {}
+unsafe impl<T: ?Sized + Send, const S: usize, A: Allocator + Send> Send for TinyBoxSized<T, S, A> {}
 
 // SAFETY: Same reasoning as `Send`. The inner `T` is accessed through a pointer (heap) or inline
 // storage (inline). There are no unsafe interior mutability primitives. Since `T: Sync`, all data
 // inside the box can be safely shared between threads via `&T`.
-unsafe impl<T: ?Sized + Sync, const S: usize> Sync for TinyBoxSized<T, S> {}
+unsafe impl<T: ?Sized + Sync, const S: usize, A: Allocator + Sync> Sync for TinyBoxSized<T, S, A> {}
 
-impl<const S: usize> TinyBoxSized<dyn any::Any, S> {
+impl<const S: usize, A: Allocator> TinyBoxSized<dyn any::Any, S, A> {
     /// Attempts to downcast this tiny-box to a concrete type.
     ///
     /// # Errors
     ///
     /// Returns `Err(self)` if the inner value is not of type `T`.
     #[inline]
-    pub fn downcast<U: any::Any>(self) -> Result<TinyBoxSized<U, S>, Self> {
+    pub fn downcast<U: any::Any>(self) -> Result<TinyBoxSized<U, S, A>, Self> {
         if self.is::<U>() {
             // SAFETY: `self.is::<U>()` verified that the inner value is indeed of type `U`.
             // `cast_unchecked` consumes `self` (no aliasing) and casts the pointer to `*mut U`,
@@ -635,14 +844,14 @@ impl<const S: usize> TinyBoxSized<dyn any::Any, S> {
     }
 }
 
-impl<const S: usize> TinyBoxSized<dyn any::Any + Send, S> {
+impl<const S: usize, A: Allocator> TinyBoxSized<dyn any::Any + Send, S, A> {
     /// Attempts to downcast this tiny-box to a concrete type.
     ///
     /// # Errors
     ///
     /// Returns `Err(self)` if the inner value is not of type `T`.
     #[inline]
-    pub fn downcast<U: any::Any>(self) -> Result<TinyBoxSized<U, S>, Self> {
+    pub fn downcast<U: any::Any>(self) -> Result<TinyBoxSized<U, S, A>, Self> {
         if self.is::<U>() {
             // SAFETY: `self.is::<U>()` verified that the inner value is indeed of type `U`.
             // `cast_unchecked` consumes `self` (no aliasing) and casts the pointer to `*mut U`,
@@ -654,14 +863,14 @@ impl<const S: usize> TinyBoxSized<dyn any::Any + Send, S> {
     }
 }
 
-impl<const S: usize> TinyBoxSized<dyn any::Any + Send + Sync, S> {
+impl<const S: usize, A: Allocator> TinyBoxSized<dyn any::Any + Send + Sync, S, A> {
     /// Attempts to downcast this tiny-box to a concrete type.
     ///
     /// # Errors
     ///
     /// Returns `Err(self)` if the inner value is not of type `T`.
     #[inline]
-    pub fn downcast<U: any::Any>(self) -> Result<TinyBoxSized<U, S>, Self> {
+    pub fn downcast<U: any::Any>(self) -> Result<TinyBoxSized<U, S, A>, Self> {
         if self.is::<U>() {
             // SAFETY: `self.is::<U>()` verified that the inner value is indeed of type `U`.
             // `cast_unchecked` consumes `self` (no aliasing) and casts the pointer to `*mut U`,
